@@ -1451,6 +1451,7 @@ def next_replan_attempt(
     base = replan_operation(obligation)
     recover = recovery_probe(service, actor, obligation=obligation, evidence=evidence, bypass=bypass)
     attempt = 0
+    host_failure_count = 0
     while True:
         # Bound transport size independently of the number of prior waits.
         waits: list[ScheduledTurnCheck] = []
@@ -1532,9 +1533,12 @@ def next_replan_attempt(
             )
             ends.append(completed.timestamp())
             attempt += 1
+        counts: dict[str, int] = {}
         checks = scheduled_turn_followups(
             guard, waits, actor=actor, obligation=obligation, wait_count=attempt - len(waits) + 1,
+            host_failure_count=host_failure_count, counts_out=counts,
         )
+        host_failure_count = counts.get("host_failure_count", host_failure_count)
         if len(checks) != len(waits):
             return None, None
         for end, check in zip(ends, checks, strict=True):

@@ -410,6 +410,7 @@ def direct_progress_eligible(
 def scheduled_turn_followups(
     decision: Mapping[str, Any], executions: Sequence[ScheduledTurnCheck], *,
     actor: Mapping[str, Any], obligation: str | None = None, wait_count: int = 0,
+    host_failure_count: int = 0, counts_out: dict[str, int] | None = None,
 ) -> list[dict[str, Any]]:
     """Submit adjacent receipt facts once per current Quota snapshot, preserving order."""
     if not executions:
@@ -418,6 +419,7 @@ def scheduled_turn_followups(
 
     result = _controller_result(
         "scheduled_followup", decision=decision, obligation=obligation, wait_count=wait_count,
+        host_failure_count=host_failure_count,
         pending_delegation=review_delegations(decision, actor.get("agent_id", "")) if obligation else None,
         actor={key: actor.get(key) for key in ("goal_id", "agent_id")},
         checks=[check.facts() for check in executions],
@@ -425,6 +427,8 @@ def scheduled_turn_followups(
     followups = result.get("followups", [])
     if not isinstance(followups, list):
         raise RuntimeError("TypeScript Turn controller returned invalid followups")
+    if counts_out is not None and isinstance(result.get("host_failure_count"), int):
+        counts_out["host_failure_count"] = result["host_failure_count"]
     return followups
 
 

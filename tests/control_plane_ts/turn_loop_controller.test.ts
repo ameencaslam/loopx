@@ -311,32 +311,51 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
       stride_control: {reference_obligation_id: replanObligation, reference_context_id: "ctx-1"},
     },
   });
-  const makeReplanCheck = (failure: JsonObject, errorCode: string | null = "quota_exhausted", extraExec: JsonObject = {}) => ({
-    execution: {
-      schema_version: "loopx_turn_execution_v0",
-      ok: false,
-      mode: "run_once",
-      execution_mode: "isolated-headless",
-      status: "failed",
-      result_kind: "host_failure",
-      error_code: errorCode,
-      dry_run: false,
-      replayed: false,
-      quota_slot_spend_count: 0,
-      resume_turn_key: replanReceipt.turn_key,
-      host: {executable: "built-in", kind: "oar"},
-      host_failure: failure,
-      scheduler: {completed: false},
-      receipt: replanReceipt,
-      effects: {host_invoked: true, state_written: false, quota_spent: false, scheduler_acknowledged: false},
-      ...extraExec,
-    },
-    exhausted: false,
-    review_observation: {
-      turn_key: replanReceipt.turn_key,
-      request_instance: replanInstance,
-      receipt: replanReceipt,
-      identity: replanBinding,
+  const makeReplanCheck = (
+    failure: JsonObject,
+    errorCode: string | null = "quota_exhausted",
+    extraExec: JsonObject = {},
+    slotSuffix = "",
+  ) => {
+    const turnInstance = slotSuffix ? `${replanInstance}.${slotSuffix}` : replanInstance;
+    const binding = slotSuffix
+      ? settlementIdentityPayload({
+        goal_id: identity.goal_id,
+        agent_id: identity.agent_id,
+        todo_id: "",
+        turn_instance_id: turnInstance,
+        replan_obligation_id: replanObligation,
+      })
+      : replanBinding;
+    const receipt = slotSuffix
+      ? {...replanReceipt, turn_key: `${replanReceipt.turn_key}-${slotSuffix}`, settlement_effect_id: binding.effect_id}
+      : replanReceipt;
+    return {
+      execution: {
+        schema_version: "loopx_turn_execution_v0",
+        ok: false,
+        mode: "run_once",
+        execution_mode: "isolated-headless",
+        status: "failed",
+        result_kind: "host_failure",
+        error_code: errorCode,
+        dry_run: false,
+        replayed: false,
+        quota_slot_spend_count: 0,
+        resume_turn_key: receipt.turn_key,
+        host: {executable: "built-in", kind: "oar"},
+        host_failure: failure,
+        scheduler: {completed: false},
+        receipt,
+        effects: {host_invoked: true, state_written: false, quota_spent: false, scheduler_acknowledged: false},
+        ...extraExec,
+      },
+      exhausted: false,
+      review_observation: {
+        turn_key: receipt.turn_key,
+        request_instance: turnInstance,
+        receipt,
+        identity: binding,
       host: {executable: "built-in", kind: "oar"},
       attempt: 1,
       completed_phases: [],
@@ -369,7 +388,8 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
         recorded_effects: {host_invoked: null, state_written: false, quota_spent: false, scheduler_acknowledged: false},
       },
     },
-  });
+    };
+  };
   // Loss of Goal authority after a governance launch has no failed receipt.
   // An advisory OAR launch also needs the original observation scope.
   const prior = makeReplanCheck(hostFailure).review_observation;
@@ -490,7 +510,6 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
     retry: {strategy: "same_configuration", max_attempts: 3, backoff_seconds: 15},
   };
   for (const [waitCount, badRetryCheck] of [
-    [3, makeReplanCheck(transportLostFailure, "transport_lost")],
     [1, makeReplanCheck(spoofedAuthFailure, "auth_failed")],
     [1, makeReplanCheck(tamperedPolicyFailure, "transport_lost")],
     [1, makeReplanCheck(transportLostFailure, "transport_lost", {
@@ -508,6 +527,77 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
     assert.equal(failClosed.ok, true);
     assert.deepEqual((failClosed.value as JsonObject).followups, [{}]);
   }
+
+  // Prior quota_exhausted cooldown does not consume the first executor_timeout retry budget,
+  // while two consecutive executor_timeouts (or a post-write timeout) still fail closed.
+  const executorTimeoutFailure = {
+    schema_version: "loopx_turn_host_failure_v0",
+    kind: "executor_timeout",
+    attempt: 1,
+    retryable: true,
+    retry: {strategy: "same_configuration", max_attempts: 2, backoff_seconds: 5},
+  };
+  const mixedRes = controllerRequest({
+    operation: "scheduled_followup",
+    decision: replanDecision,
+    actor: {goal_id: identity.goal_id, agent_id: identity.agent_id},
+    obligation: replanObligation,
+    wait_count: 1,
+    checks: [
+      makeReplanCheck(hostFailure, "quota_exhausted", {}, "q1"),
+      makeReplanCheck(executorTimeoutFailure, "executor_timeout", {}, "t1"),
+      makeReplanCheck(executorTimeoutFailure, "executor_timeout", {}, "t2"),
+    ],
+  });
+  assert.equal(mixedRes.ok, true);
+  assert.deepEqual((mixedRes.value as JsonObject).followups, [
+    {recheck_after_seconds: 600},
+    {recheck_after_seconds: 120},
+    {},
+  ]);
+  assert.equal((mixedRes.value as JsonObject).host_failure_count, 2);
+
+  const consecutiveTimeoutsRes = controllerRequest({
+    operation: "scheduled_followup",
+    decision: replanDecision,
+    actor: {goal_id: identity.goal_id, agent_id: identity.agent_id},
+    obligation: replanObligation,
+    wait_count: 1,
+    checks: [
+      makeReplanCheck(executorTimeoutFailure, "executor_timeout", {}, "c1"),
+      makeReplanCheck(executorTimeoutFailure, "executor_timeout", {}, "c2"),
+    ],
+  });
+  assert.equal(consecutiveTimeoutsRes.ok, true);
+  assert.deepEqual((consecutiveTimeoutsRes.value as JsonObject).followups, [
+    {recheck_after_seconds: 60},
+    {},
+  ]);
+
+  const crossBatchExhaustedRes = controllerRequest({
+    operation: "scheduled_followup",
+    decision: replanDecision,
+    actor: {goal_id: identity.goal_id, agent_id: identity.agent_id},
+    obligation: replanObligation,
+    wait_count: 17,
+    host_failure_count: 1,
+    checks: [makeReplanCheck(executorTimeoutFailure, "executor_timeout", {}, "b2")],
+  });
+  assert.equal(crossBatchExhaustedRes.ok, true);
+  assert.deepEqual((crossBatchExhaustedRes.value as JsonObject).followups, [{}]);
+
+  const postWriteTimeoutRes = controllerRequest({
+    operation: "scheduled_followup",
+    decision: replanDecision,
+    actor: {goal_id: identity.goal_id, agent_id: identity.agent_id},
+    obligation: replanObligation,
+    wait_count: 1,
+    checks: [makeReplanCheck(executorTimeoutFailure, "executor_timeout", {
+      effects: {host_invoked: true, state_written: true, quota_spent: false, scheduler_acknowledged: false},
+    }, "pw1")],
+  });
+  assert.equal(postWriteTimeoutRes.ok, true);
+  assert.deepEqual((postWriteTimeoutRes.value as JsonObject).followups, [{}]);
 
   const choiceSource = {
     ok: true,

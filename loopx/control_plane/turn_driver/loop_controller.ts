@@ -417,9 +417,23 @@ function scheduledFollowup(params: JsonObject): JsonObject {
   // A single integrity check covers this snapshot. Every receipt still has
   // to prove its own selection or its position in the same replan obligation.
   if (!Array.isArray(params.checks)) return {};
-  return {followups: params.checks.map((candidate, index) =>
-    scheduledReceipt(object(candidate), decision, fresh, actor, params.obligation, params.pending_delegation,
-      typeof params.wait_count === "number" ? params.wait_count + index : null))};
+  const failureState = {
+    count:
+      typeof params.host_failure_count === "number"
+      && Number.isSafeInteger(params.host_failure_count)
+      && params.host_failure_count >= 0
+        ? params.host_failure_count
+        : 0,
+  };
+  return {
+    followups: params.checks.map((candidate, index) =>
+      scheduledReceipt(
+        object(candidate), decision, fresh, actor, params.obligation, params.pending_delegation,
+        typeof params.wait_count === "number" ? params.wait_count + index : null,
+        failureState,
+      )),
+    host_failure_count: failureState.count,
+  };
 }
 
 function interruptedInvocation(original: JsonObject): boolean {
@@ -720,12 +734,13 @@ function provenReplanUnspentHostFailure(result: JsonObject, observed: JsonObject
 
 function replanHostFailureBackoff(
   result: JsonObject, observed: JsonObject, obligation: unknown, waitCount: unknown,
+  failureState: {count: number},
 ): number | null {
   if (result.result_kind !== "host_failure" || !provenReplanUnspentHostFailure(result, observed, obligation)) {
     return null;
   }
-  const attempt = typeof waitCount === "number" && Number.isSafeInteger(waitCount) && waitCount >= 1 ? waitCount : 1;
-  if (isQuotaExhaustedHostFailure(result)) return quotaCooldownSeconds(result, attempt);
+  const quotaAttempt = typeof waitCount === "number" && Number.isSafeInteger(waitCount) && waitCount >= 1 ? waitCount : 1;
+  if (isQuotaExhaustedHostFailure(result)) return quotaCooldownSeconds(result, quotaAttempt);
   let normalized: JsonObject;
   try {
     normalized = normalizeHostFailure(result.host_failure);
@@ -739,6 +754,11 @@ function replanHostFailureBackoff(
       || typeof backoff !== "number" || !Number.isSafeInteger(backoff) || backoff < 0) {
     return null;
   }
+  const recordedAttempt = typeof normalized.attempt === "number" && Number.isSafeInteger(normalized.attempt) && normalized.attempt >= 1
+    ? normalized.attempt
+    : 1;
+  failureState.count += 1;
+  const attempt = Math.max(recordedAttempt, failureState.count);
   return attempt < maxAttempts ? backoff : null;
 }
 
@@ -1044,7 +1064,8 @@ function isSelectedRepair(result: JsonObject): boolean {
 }
 
 function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonObject, actor: JsonObject,
-  requestedObligation: unknown, pendingDelegation: unknown, waitCount: number | null): JsonObject {
+  requestedObligation: unknown, pendingDelegation: unknown, waitCount: number | null,
+  failureState: {count: number}): JsonObject {
   const result = object(params.execution), receipt = object(result.receipt), origin = object(receipt.lineage);
   if (has(params, "watch_observation")) {
     return requestedObligation == null && fresh.route !== "replan_required"
@@ -1108,7 +1129,7 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
     if (stopped && result.result_kind === "wait") return replanFollowup(decision, waitCount, null);
     const observed = object(params.review_observation);
     if (hostFailureReplan) {
-      const backoff = replanHostFailureBackoff(result, observed, obligation, waitCount);
+      const backoff = replanHostFailureBackoff(result, observed, obligation, waitCount, failureState);
       return backoff !== null ? replanFollowup(decision, waitCount, null, backoff) : {};
     }
     if (!provenReplanRejection(result, observed, obligation)) return {};
